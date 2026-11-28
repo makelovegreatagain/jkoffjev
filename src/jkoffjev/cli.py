@@ -11,6 +11,7 @@ from typing import Any
 import torch
 
 from jkoffjev.config import (
+    DEFAULT_MODEL_ID,
     AggregationConfig,
     CalibrationProfile,
     EarlyExitConfig,
@@ -53,6 +54,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         model=ModelLoadConfig(
             model_id_or_path=args.model,
             backend=args.backend,
+            readout_mode=args.readout,
             dtype=args.dtype,
             device_map=args.device_map,
             attn_implementation=args.attn_impl,
@@ -68,6 +70,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             max_pixels=args.max_pixels,
             golden_order=not args.sequential_order,
             use_audio=not args.no_audio,
+            interleave_av=args.interleave_av,
             strict_modality_isolation=args.strict_modality_isolation,
             coarse_to_fine=args.coarse_to_fine,
             fine_extra_clips=args.fine_extra_clips,
@@ -265,7 +268,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="批量扫描本地视频/图片并输出 JSON/CSV 报告")
     p_scan.add_argument("inputs", nargs="+", help="待扫描的视频/图片文件或目录路径")
     p_scan.add_argument("--backend", choices=["qwen_omni", "tiny_thinker", "mock"], default="qwen_omni", help="模型后端（本地无权重联调可用 mock 或 tiny_thinker）")
-    p_scan.add_argument("--model", default="Qwen/Qwen2.5-Omni-3B", help="模型名称或本地纯 Thinker 权重目录")
+    p_scan.add_argument("--model", default=DEFAULT_MODEL_ID, help=f"模型 ID 或本地目录（默认 {DEFAULT_MODEL_ID}，也支持 Qwen/Qwen2.5-Omni-3B 及 prune 产物）")
+    p_scan.add_argument("--readout", choices=["auto", "marker", "kv_branch"], default="auto", help="读出模式：auto（jevtrainer 权重自动用 marker 单次前向出全题，原版 3B 用 kv_branch）")
     p_scan.add_argument("--dtype", choices=["auto", "bfloat16", "float16", "float32"], default="bfloat16")
     p_scan.add_argument("--device-map", default="auto")
     p_scan.add_argument("--attn-impl", default=None, help="注意力实现（如 flash_attention_2 / sdpa）")
@@ -285,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--max-pixels", type=int, default=28 * 28 * 256, help="单帧最大像素上限（默认 28*28*256）")
     p_scan.add_argument("--sequential-order", action="store_true", help="按时间顺序抽窗（默认采用中后段优先的黄金顺序）")
     p_scan.add_argument("--no-audio", action="store_true", help="禁用音频抽取")
+    p_scan.add_argument("--interleave-av", action=argparse.BooleanOptionalAction, default=None, help="是否启用 2s chunk 音画交错（默认 auto：marker/jevtrainer-omni3b 自动开启）")
     p_scan.add_argument("--strict-modality-isolation", action="store_true", help="严格声画隔离：视觉/音频专属问题分别独立 Prefill")
     p_scan.add_argument("--permutation-check", action="store_true", help="二元问题启用选项顺序翻转均值去偏")
     p_scan.add_argument("--early-exit", action=argparse.BooleanOptionalAction, default=False, help="是否启用高置信早停（默认关闭以便收集完整切片做实验）")

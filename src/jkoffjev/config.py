@@ -8,16 +8,21 @@ from typing import Literal
 
 AggregationMethod = Literal["topk_mean", "noisy_or", "max"]
 BackendKind = Literal["qwen_omni", "mock", "tiny_thinker"]
+ReadoutMode = Literal["auto", "marker", "kv_branch"]
 VerdictState = Literal["adult", "uncertain", "safe"]
 DTypeName = Literal["auto", "bfloat16", "float16", "float32"]
+
+DEFAULT_MODEL_ID = "weihongliang/jevtrainer-omni3b-2026-10-04"
+RAW_QWEN_OMNI_MODEL_ID = "Qwen/Qwen2.5-Omni-3B"
 
 
 @dataclass
 class ModelLoadConfig:
-    """Configuration for loading Qwen2.5-Omni-3B Thinker-only weights."""
+    """Configuration for loading Qwen2.5-Omni-3B Thinker-only or jevtrainer-omni3b weights."""
 
-    model_id_or_path: str = "Qwen/Qwen2.5-Omni-3B"
+    model_id_or_path: str = DEFAULT_MODEL_ID
     backend: BackendKind = "qwen_omni"
+    readout_mode: ReadoutMode = "auto"
     dtype: DTypeName = "bfloat16"
     device_map: str = "auto"
     attn_implementation: str | None = None
@@ -43,6 +48,7 @@ class SamplingConfig:
     short_video_threshold_sec: float = 20.0
     golden_order: bool = True
     use_audio: bool = True
+    interleave_av: bool | None = None  # None = auto (True for jevtrainer-omni3b / marker, else False)
     strict_modality_isolation: bool = False
     coarse_to_fine: bool = False
     fine_extra_clips: int = 2

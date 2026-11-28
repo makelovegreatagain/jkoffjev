@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import string
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from jkoffjev.jev.schema import QuestionSpec
+
+DECISION_MARKER_TOKEN = "<decision>"
+MARKER_SYMBOLS = list(string.ascii_uppercase + string.ascii_lowercase + string.digits)
+MARKER_SYSTEM_PROMPT = (
+    "You are a decision model. Read the state and the decision schema, then fill every field of the "
+    "JSON object with the symbol of exactly one option."
+)
 
 
 class TokenizerLike(Protocol):
@@ -129,3 +138,58 @@ def build_qwen_prefix_messages(
         {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
         {"role": "user", "content": user_content},
     ]
+
+
+def _clean_marker_text(text: str) -> str:
+    """Prevent prompt text from forging the ``<decision>`` readout marker token."""
+    return text.replace(DECISION_MARKER_TOKEN, "‹decision>")
+
+
+def _marker_option_text(label: str, desc: str, qkind: str) -> str:
+    """Match ``jevtrainer/readouts/base.py:option_text`` formatting exactly."""
+    if qkind == "score":
+        return desc or label
+    if not desc or desc == label:
+        return label
+    return f"{label}: {desc}"
+
+
+def marker_symbols_for(question: QuestionSpec) -> list[str]:
+    """Return ordered single-char marker symbols ``A, B, C, ...`` for a question."""
+    n = question.num_options
+    if n > len(MARKER_SYMBOLS):
+        raise ValueError(
+            f"Question '{question.name}' has {n} options, exceeding MarkerReadout max {len(MARKER_SYMBOLS)}."
+        )
+    return MARKER_SYMBOLS[:n]
+
+
+def build_marker_schema_text(
+    questions: list[QuestionSpec],
+    *,
+    state_text: str = "Evaluate the attached media clip for content rating and moderation.",
+) -> tuple[str, str]:
+    """Build user prompt text and assistant JSON skeleton matching ``jevtrainer/readouts/marker.py``.
+
+    Returns:
+        ``(user_text, assistant_json_skeleton)`` where the skeleton places one
+        ``<decision>`` marker token per question in order.
+    """
+    lines = ["## State", _clean_marker_text(state_text), "", "## Decision schema"]
+    for q in questions:
+        lines.append(f"### {q.name} ({q.kind})")
+        lines.append(_clean_marker_text(q.prompt))
+        for sym, key, desc in zip(
+            marker_symbols_for(q), q.option_keys, q.option_descriptions, strict=True
+        ):
+            opt_line = _clean_marker_text(_marker_option_text(key, desc, q.kind))
+            lines.append(f"{sym} = {opt_line}")
+        lines.append("")
+
+    user_text = "\n".join(lines)
+    skeleton = json.dumps(
+        {q.name: DECISION_MARKER_TOKEN for q in questions},
+        indent=4,
+        ensure_ascii=False,
+    )
+    return user_text, skeleton

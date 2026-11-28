@@ -149,6 +149,8 @@ def run_batch_scan(
         backend=resolved_backend,
         schema=resolved_schema,
         calibration=calibration,
+        readout_mode=config.model.readout_mode,
+        interleave_av=config.sampling.interleave_av,
         strict_modality_isolation=config.sampling.strict_modality_isolation,
         permutation_check=config.permutation_check,
     )
@@ -179,6 +181,8 @@ def run_batch_scan(
         "schema_version": resolved_schema.version,
         "backend": config.model.backend,
         "model": config.model.model_id_or_path,
+        "readout_mode": engine.active_readout,
+        "interleave_av": engine.interleave_av,
         "strict_modality_isolation": config.sampling.strict_modality_isolation,
         "early_exit_enabled": config.early_exit.enabled,
         "aggregation_method": config.aggregation.method,

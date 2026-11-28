@@ -31,28 +31,43 @@ uv run jkoffjev scan ./some_video_dir \
   --output-csv ./outputs/report.csv
 ```
 
-### 2. CUDA GPU 实跑（`Qwen/Qwen2.5-Omni-3B` Thinker-Only）
+### 2. CUDA GPU 实跑
+
+#### 方式 A（主推首选）：直接使用 `weihongliang/jevtrainer-omni3b-2026-10-04`
+该模型已是开源社区基于 **Qwen2.5-Omni-3B Thinker-Only**（已彻底剥离 Talker/Token2Wav）在 75k 多模态样本上练好的 System-One 决策底座（未校准 `ECE = 0.0092`），`jkoffjev` 原生识别其 `model/` + `tokenizer/` + `readout.safetensors` + `calibration.json` 目录，自动启用 **`MarkerReadout` 绝对 1 次前向同时出全部 6 题**与 2s chunk 音画交错：
 
 ```bash
 # 安装 GPU 推理依赖
 uv sync --extra omni
 
+# 直接运行（默认 model 即 weihongliang/jevtrainer-omni3b-2026-10-04，--readout auto 自动切 marker）
+jkoffjev scan /path/to/videos \
+  --backend qwen_omni \
+  --model weihongliang/jevtrainer-omni3b-2026-10-04 \
+  --dtype bfloat16 \
+  --num-clips 8 --clip-duration 6 --fps 1.0 \
+  --checkpoint ./outputs/state.jsonl \
+  --output-json ./outputs/report.json \
+  --output-csv ./outputs/report.csv
+```
+
+#### 方式 B（E1 对照基线）：使用原始 `Qwen/Qwen2.5-Omni-3B` + 离线裁剪
+```bash
 # （推荐）离线剥离 Talker & Token2Wav 生成纯 Thinker 权重
 jkoffjev prune \
   --src ./weights/Qwen2.5-Omni-3B \
   --dst ./weights/Qwen2.5-Omni-3B-Thinker
 
-# 扫描本地视频目录（首跑建议不开启早停以采集全时间线用于 replay 实验）
+# 扫描本地视频目录（自动走 KV-Cache 分支读出模式）
 jkoffjev scan /path/to/videos \
   --backend qwen_omni \
   --model ./weights/Qwen2.5-Omni-3B-Thinker \
+  --readout kv_branch \
   --dtype bfloat16 \
-  --num-clips 8 \
-  --clip-duration 6 \
-  --fps 1.0 \
-  --checkpoint ./outputs/state.jsonl \
-  --output-json ./outputs/report.json \
-  --output-csv ./outputs/report.csv
+  --num-clips 8 --clip-duration 6 --fps 1.0 \
+  --checkpoint ./outputs/state_raw3b.jsonl \
+  --output-json ./outputs/report_raw3b.json \
+  --output-csv ./outputs/report_raw3b.csv
 ```
 
 ### 3. 离线策略实验（早停 / 聚合调优）与温度校准

@@ -1,4 +1,4 @@
-"""Jev System-One decision engine orchestrating shared Prefill & KV-cache branching."""
+"""Jev System-One decision engine supporting MarkerReadout (1-pass) and KV-Cache branching."""
 
 from __future__ import annotations
 
@@ -7,9 +7,13 @@ from typing import Any
 
 import torch
 
-from jkoffjev.config import CalibrationProfile, QuestionCalibration
+from jkoffjev.config import CalibrationProfile, QuestionCalibration, ReadoutMode
 from jkoffjev.jev.decision_head import JevSlotHead, MultiTaskDecisionHead
-from jkoffjev.jev.prompts import build_question_suffix, resolve_anchor_token_ids
+from jkoffjev.jev.prompts import (
+    build_question_suffix,
+    marker_symbols_for,
+    resolve_anchor_token_ids,
+)
 from jkoffjev.jev.readout import (
     ZeroShotLogitReadout,
     average_permuted_logits,
@@ -25,10 +29,15 @@ from jkoffjev.model.backends import ModalityMode, ModelBackend, PrefixState
 class JevEngine:
     """Non-autoregressive System-One evaluator over a Thinker-only ModelBackend.
 
-    For each clip, encodes the multimodal prefix ONCE into a KV cache, then
-    branches across all schema questions in single-forward passes (restoring
-    the cache after each branch). Supports both zero-shot logit readout and
-    attached Jev-Omni Decision Heads, as well as strict modality isolation.
+    Supports three readout paths seamlessly:
+      1. **MarkerReadout** (native for ``weihongliang/jevtrainer-omni3b-2026-10-04``):
+         evaluates all schema questions in **one single forward pass** via
+         ``<decision>`` placeholders in an assistant JSON skeleton.
+      2. **KV-Cache Branching** (zero-shot for raw ``Qwen/Qwen2.5-Omni-3B``):
+         encodes the multimodal prefix once, then branches per question and
+         restores the DynamicCache in O(1).
+      3. **Decision Head** (``JevSlotHead`` / ``MultiTaskDecisionHead``):
+         skips ``lm_head`` completely and projects final hidden states via ``head.pt``.
     """
 
     def __init__(
@@ -37,6 +46,8 @@ class JevEngine:
         schema: JevSchema,
         *,
         calibration: CalibrationProfile | None = None,
+        readout_mode: ReadoutMode = "auto",
+        interleave_av: bool | None = None,
         strict_modality_isolation: bool = False,
         permutation_check: bool = False,
     ) -> None:
@@ -47,14 +58,49 @@ class JevEngine:
         self.permutation_check = permutation_check
         self.readout = ZeroShotLogitReadout(calibration=self.calibration)
 
-        # Pre-validate single-token anchors unless using a Decision Head exclusively.
+        if self.backend.decision_head is not None:
+            self.active_readout = "decision_head"
+        elif readout_mode == "marker":
+            if not self.backend.supports_marker_readout:
+                raise ValueError(
+                    "readout_mode='marker' requested, but backend does not expose a '<decision>' token."
+                )
+            self.active_readout = "marker"
+        elif readout_mode == "auto" and self.backend.supports_marker_readout:
+            self.active_readout = "marker"
+        else:
+            self.active_readout = "kv_branch"
+
+        self.interleave_av = (
+            bool(interleave_av)
+            if interleave_av is not None
+            else bool(self.backend.default_interleave_av)
+        )
+
+        # Pre-validate single-token anchors for whichever readout mode is active.
         self._anchor_ids: dict[str, list[list[int]]] = {}
-        if self.backend.decision_head is None:
+        self._marker_symbol_ids: dict[str, list[list[int]]] = {}
+        if self.active_readout == "kv_branch":
             for q in self.schema.question_list():
                 self._anchor_ids[q.name] = resolve_anchor_token_ids(
                     self.backend.tokenizer,
                     q.anchors,
                 )
+        elif self.active_readout == "marker":
+            for q in self.schema.question_list():
+                # MarkerReadout always uses bare single-char A, B, C... symbols.
+                self._marker_symbol_ids[q.name] = resolve_anchor_token_ids(
+                    self.backend.tokenizer,
+                    marker_symbols_for(q),
+                    include_space_variants=False,
+                )
+
+    def _effective_calibration(self, question_name: str) -> QuestionCalibration:
+        if question_name in self.calibration.questions:
+            return self.calibration.questions[question_name]
+        if self.backend.default_temperature is not None:
+            return QuestionCalibration(temperature=self.backend.default_temperature)
+        return QuestionCalibration()
 
     def _modality_available(self, question: QuestionSpec, clip: ClipSample) -> bool:
         if question.modality_requires == "audio":
@@ -97,7 +143,7 @@ class JevEngine:
             else:
                 raise TypeError(f"Unsupported decision head type: {type(head)!r}")
 
-        q_cal = self.calibration.get(question.name)
+        q_cal = self._effective_calibration(question.name)
         head_cfg = self.backend.decision_head_config
         if head_cfg is not None and head_cfg.temperature != 1.0 and q_cal.temperature == 1.0:
             q_cal = QuestionCalibration(temperature=head_cfg.temperature, bias=q_cal.bias)
@@ -144,7 +190,7 @@ class JevEngine:
                 question=question,
                 option_logits=merged_logits,
                 option_keys=question.option_keys,
-                calibration=self.calibration.get(question.name),
+                calibration=self._effective_calibration(question.name),
                 modality_mode=modality_mode,
             )
 
@@ -152,7 +198,7 @@ class JevEngine:
             question=question,
             option_logits=fwd_logits,
             option_keys=formatted.option_keys,
-            calibration=self.calibration.get(question.name),
+            calibration=self._effective_calibration(question.name),
             modality_mode=modality_mode,
         )
 
@@ -161,7 +207,7 @@ class JevEngine:
         t0 = time.perf_counter()
         results: dict[str, QuestionResult] = {}
 
-        # Group active questions by required Prefill modality so each modality is prefilled at most once.
+        # Group active questions by required modality so each modality is encoded at most once.
         groups: dict[ModalityMode, list[QuestionSpec]] = {}
         for q in self.schema.question_list():
             if not self._modality_available(q, clip):
@@ -175,23 +221,42 @@ class JevEngine:
             mode = self._target_modality_mode(q)
             groups.setdefault(mode, []).append(q)
 
-        use_head = self.backend.decision_head is not None
-        for mode, questions in groups.items():
-            prefix = self.backend.prefill(
-                self.schema.system_prompt,
-                clip,
-                modality_mode=mode,
-            )
-            try:
-                for q in questions:
-                    if use_head:
-                        results[q.name] = self._eval_question_with_head(q, prefix, mode)
-                    else:
-                        results[q.name] = self._eval_question_zero_shot(q, prefix, mode)
-            finally:
-                self.backend.release_prefix(prefix)
+        if self.active_readout == "marker":
+            for mode, questions in groups.items():
+                vocab_logits_list = self.backend.evaluate_marker_group(
+                    clip,
+                    questions,
+                    modality_mode=mode,
+                    interleave_av=self.interleave_av,
+                )
+                for q, vocab_logits in zip(questions, vocab_logits_list, strict=True):
+                    opt_logits = extract_anchor_logits(
+                        vocab_logits, self._marker_symbol_ids[q.name]
+                    )
+                    results[q.name] = decode_question_from_logits(
+                        question=q,
+                        option_logits=opt_logits,
+                        option_keys=q.option_keys,
+                        calibration=self._effective_calibration(q.name),
+                        modality_mode=mode,
+                    )
+        else:
+            use_head = self.active_readout == "decision_head"
+            for mode, questions in groups.items():
+                prefix = self.backend.prefill(
+                    self.schema.system_prompt,
+                    clip,
+                    modality_mode=mode,
+                )
+                try:
+                    for q in questions:
+                        if use_head:
+                            results[q.name] = self._eval_question_with_head(q, prefix, mode)
+                        else:
+                            results[q.name] = self._eval_question_zero_shot(q, prefix, mode)
+                finally:
+                    self.backend.release_prefix(prefix)
 
-        # Preserve canonical schema question order in the output dict.
         ordered_results = {q.name: results[q.name] for q in self.schema.question_list()}
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return ClipEvaluation(

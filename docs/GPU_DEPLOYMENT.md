@@ -24,17 +24,22 @@ ffmpeg -version && ffprobe -version
 
 ---
 
-## 2. 离线裁剪：彻底剥离 Talker & Token2Wav（推荐）
+## 2. 模型权重准备（两条路线）
 
-`Qwen/Qwen2.5-Omni-3B` 原始仓库包含约 12 GB 权重，其中 `talker.*` 与 `token2wav.*` 在纯识别任务中完全无用。
+### 路线 A（推荐主推）：`weihongliang/jevtrainer-omni3b-2026-10-04`（免裁剪，开箱即纯 Thinker）
 
-虽然 `jkoffjev scan` 直接指定原始仓库也能跳过 Talker 不加载进显存，但提前做一次离线权重裁剪可以：
-- 显著减小磁盘占用；
-- 加速模型冷启动加载；
-- 将嵌套的 `thinker_config` 平铺为独立的纯 Thinker checkpoint，避免不同 `transformers` 版本下的复合配置差异。
+该模型已经剥离 Talker/Token2Wav 并合并了通用多模态决策 LoRA（`ECE=0.0092`），目录结构包含 `model/`、`tokenizer/`、`readout.safetensors`（`<decision>` 专用向量）、`readout.json` 与 `calibration.json`。`jkoffjev` 会自动识别该目录结构并开启 `MarkerReadout`（1 次前向同时出全部 6 题）与默认温度 `1.044`：
 
 ```bash
-# 第一步：先下载原始模型到本地（或使用已有本地目录）
+huggingface-cli download weihongliang/jevtrainer-omni3b-2026-10-04 --local-dir ./weights/jevtrainer-omni3b
+```
+
+### 路线 B（原版对照）：离线裁剪 `Qwen/Qwen2.5-Omni-3B` 剥离 Talker & Token2Wav
+
+`Qwen/Qwen2.5-Omni-3B` 原始仓库包含约 12 GB 权重，其中 `talker.*` 与 `token2wav.*` 在纯识别任务中完全无用。提前做一次离线权重裁剪可以减小磁盘占用、加速加载，并将嵌套 `thinker_config` 平铺为独立纯 Thinker checkpoint：
+
+```bash
+# 第一步：下载原始模型到本地
 huggingface-cli download Qwen/Qwen2.5-Omni-3B --local-dir ./weights/Qwen2.5-Omni-3B
 
 # 第二步：纯 CPU 流式剥离 Talker 与 Token2Wav，零 GPU 占用
@@ -42,8 +47,6 @@ jkoffjev prune \
   --src ./weights/Qwen2.5-Omni-3B \
   --dst ./weights/Qwen2.5-Omni-3B-Thinker
 ```
-
-裁剪完成后，`./weights/Qwen2.5-Omni-3B-Thinker` 中仅包含视觉编码器、音频编码器与 Qwen2.5-3B Thinker LLM 权重，并附带 `prune_manifest.json` 记录裁剪前后统计。
 
 ---
 
