@@ -246,6 +246,7 @@ def _cmd_train_head(args: argparse.Namespace) -> int:
             batch_size=args.batch_size,
             lr=args.lr,
             brier_weight=args.brier_weight,
+            rps_weight=args.rps_weight,
             max_slots=args.max_slots,
         ),
     )
@@ -335,6 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--batch-size", type=int, default=64)
     p_train.add_argument("--lr", type=float, default=1e-2)
     p_train.add_argument("--brier-weight", type=float, default=0.25)
+    p_train.add_argument("--rps-weight", type=float, default=0.0, help="有序分级题可选 Ranked Probability Score 损失权重")
     p_train.add_argument("--max-slots", type=int, default=256)
     p_train.set_defaults(func=_cmd_train_head)
 

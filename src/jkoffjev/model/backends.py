@@ -41,7 +41,7 @@ class PrefixState:
 class BranchOutput:
     """Single-forward branch output carrying final-position logits and optional hidden state."""
 
-    vocab_logits: torch.Tensor  # shape: (vocab_size,)
+    vocab_logits: torch.Tensor | None = None  # shape: (vocab_size,)
     last_hidden_state: torch.Tensor | None = None  # shape: (hidden_size,)
 
 
@@ -73,19 +73,63 @@ class ModelBackend(Protocol):
         suffix_text: str,
         *,
         need_hidden: bool = False,
+        need_logits: bool = True,
     ) -> BranchOutput: ...
 
     def release_prefix(self, prefix: PrefixState) -> None: ...
 
 
 # ---------------------------------------------------------------------------
-# Version-safe KV-Cache & TMRoPE helpers (transformers 4.52+ and 5.x)
+# Version-safe KV-Cache, TMRoPE & Thinker optimization helpers (transformers 4.52+ & 5.x)
 # ---------------------------------------------------------------------------
 
 
-def _cache_kwarg_name(model: torch.nn.Module) -> str:
-    params = inspect.signature(model.forward).parameters
+def _cache_kwarg_name(module: torch.nn.Module) -> str:
+    params = inspect.signature(module.forward).parameters
     return "cache" if "cache" in params else "past_key_values"
+
+
+def _resolve_thinker_components(
+    model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, torch.nn.Module | None, bool]:
+    """Locate (backbone, lm_head, backbone_handles_multimodal) on raw or PEFT-wrapped Thinker.
+
+    Calling the backbone directly during Prefill avoids computing an unused
+    ``[1, seq_len, vocab_size]`` logit tensor (~1 GB VRAM on long clips), and
+    calling ``lm_head`` only on ``last_hidden[:, -1:, :]`` during branch
+    evaluation avoids both full-sequence vocab projection and storing all layers
+    via ``output_hidden_states=True``.
+    """
+    base = model
+    if hasattr(base, "get_base_model"):
+        try:
+            base = base.get_base_model()
+        except Exception:
+            pass
+    backbone = getattr(base, "model", None)
+    lm_head = getattr(base, "lm_head", None)
+    if backbone is None:
+        return None, lm_head, False
+    backbone_params = inspect.signature(backbone.forward).parameters
+    handles_mm = "pixel_values_videos" in backbone_params
+    return backbone, lm_head, handles_mm
+
+
+def trim_audio_padding(batch: dict[str, Any]) -> dict[str, Any]:
+    """Trim trailing 300s Whisper silence padding using ``feature_attention_mask``.
+
+    ``Qwen2_5OmniProcessor`` pads even short 6s clips to 300s (30,000 mel frames).
+    Trimming to the active mask length produces bit-identical audio encoder
+    outputs while eliminating wasted GPU transfer and Audio Tower compute.
+    """
+    feats = batch.get("input_features")
+    mask = batch.get("feature_attention_mask")
+    if isinstance(feats, torch.Tensor) and isinstance(mask, torch.Tensor):
+        valid_len = int(mask.sum(dim=-1).max().item())
+        if 0 < valid_len < feats.shape[-1]:
+            batch["input_features"] = feats[..., :valid_len].contiguous()
+            batch["feature_attention_mask"] = mask[..., :valid_len].contiguous()
+    return batch
 
 
 def _extract_output_cache(outputs: Any) -> Any:
@@ -96,11 +140,12 @@ def _extract_output_cache(outputs: Any) -> Any:
 
 
 def _extract_rope_deltas(model: torch.nn.Module) -> torch.Tensor | None:
-    inner = getattr(model, "model", None)
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    inner = getattr(base, "model", None)
     if inner is not None and getattr(inner, "rope_deltas", None) is not None:
         return inner.rope_deltas.detach().clone()
-    if getattr(model, "rope_deltas", None) is not None:
-        return model.rope_deltas.detach().clone()
+    if getattr(base, "rope_deltas", None) is not None:
+        return base.rope_deltas.detach().clone()
     return None
 
 
@@ -163,7 +208,14 @@ class QwenOmniThinkerBackend:
         self.stats = bundle.stats
         self._decision_head = bundle.decision_head
         self._decision_head_config = bundle.decision_head_config
-        self._cache_kwarg = _cache_kwarg_name(self.model)
+        self._backbone, self._lm_head, self._backbone_handles_mm = _resolve_thinker_components(
+            self.model
+        )
+        self._cache_kwarg = _cache_kwarg_name(self._backbone or self.model)
+        self._model_cache_kwarg = _cache_kwarg_name(self.model)
+        self._supports_logits_to_keep = (
+            "logits_to_keep" in inspect.signature(self.model.forward).parameters
+        )
         first_param = next(self.model.parameters())
         self._device = first_param.device
         self._model_dtype = first_param.dtype
@@ -208,11 +260,32 @@ class QwenOmniThinkerBackend:
             {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
             {"role": "user", "content": user_content},
         ]
-        rendered: str = self.processor.apply_chat_template(
-            messages,
-            add_generation_prompt=False,
-            tokenize=False,
+        # Prefer tokenizer chat template when available to avoid speech-output prompt checks
+        # performed by some versions of Qwen2_5OmniProcessor.apply_chat_template.
+        tok = self.processor.tokenizer
+        template = getattr(tok, "chat_template", None) or getattr(
+            self.processor, "chat_template", None
         )
+        if template is not None and hasattr(tok, "apply_chat_template"):
+            try:
+                rendered: str = tok.apply_chat_template(
+                    messages,
+                    chat_template=template,
+                    add_generation_prompt=False,
+                    tokenize=False,
+                )
+            except Exception:
+                rendered = self.processor.apply_chat_template(
+                    messages,
+                    add_generation_prompt=False,
+                    tokenize=False,
+                )
+        else:
+            rendered = self.processor.apply_chat_template(
+                messages,
+                add_generation_prompt=False,
+                tokenize=False,
+            )
         # Strip closing user turn tag so each question branch appends seamlessly inside the user turn.
         for suffix in ("<|im_end|>\n", "<|im_end|>"):
             if rendered.endswith(suffix):
@@ -254,7 +327,7 @@ class QwenOmniThinkerBackend:
         if use_audio and clip.audio is not None:
             proc_kwargs["audio"] = [clip.audio]
 
-        batch = self.processor(**proc_kwargs)
+        batch = trim_audio_padding(dict(self.processor(**proc_kwargs)))
         model_inputs: dict[str, Any] = {}
         for k, v in batch.items():
             if isinstance(v, torch.Tensor):
@@ -265,8 +338,15 @@ class QwenOmniThinkerBackend:
             else:
                 model_inputs[k] = v
 
-        with torch.no_grad():
-            outputs = self.model(**model_inputs, use_cache=True, use_audio_in_video=False)
+        with torch.inference_mode():
+            if self._backbone is not None and self._backbone_handles_mm:
+                # Bypass lm_head entirely during Prefill: saves ~1 GB transient logit VRAM.
+                outputs = self._backbone(**model_inputs, use_cache=True, use_audio_in_video=False)
+            else:
+                extra = {"logits_to_keep": 1} if self._supports_logits_to_keep else {}
+                outputs = self.model(
+                    **model_inputs, use_cache=True, use_audio_in_video=False, **extra
+                )
 
         kv_cache = _extract_output_cache(outputs)
         rope_deltas = _extract_rope_deltas(self.model)
@@ -290,6 +370,7 @@ class QwenOmniThinkerBackend:
         suffix_text: str,
         *,
         need_hidden: bool = False,
+        need_logits: bool = True,
     ) -> BranchOutput:
         suffix_ids = self.tokenizer.encode(suffix_text, add_special_tokens=False)
         if not suffix_ids:
@@ -310,23 +391,48 @@ class QwenOmniThinkerBackend:
             device=prefix.device,
         )
 
-        forward_kwargs: dict[str, Any] = {
-            "input_ids": q_ids,
-            "attention_mask": full_mask,
-            "position_ids": pos_ids,
-            self._cache_kwarg: prefix.kv_cache,
-            "use_cache": True,
-            "output_hidden_states": need_hidden,
-        }
-
         try:
-            with torch.no_grad():
+            with torch.inference_mode():
+                if self._backbone is not None and (not need_logits or self._lm_head is not None):
+                    # Direct backbone forward: 0 full-layer hidden state copies, 1-token lm_head projection.
+                    backbone_kwargs: dict[str, Any] = {
+                        "input_ids": q_ids,
+                        "attention_mask": full_mask,
+                        "position_ids": pos_ids,
+                        self._cache_kwarg: prefix.kv_cache,
+                        "use_cache": True,
+                    }
+                    outputs = self._backbone(**backbone_kwargs)
+                    last_h_tok = outputs[0][:, -1:, :]  # [1, 1, hidden_size]
+                    last_hidden = (
+                        last_h_tok[0, 0, :].detach().float().cpu() if need_hidden else None
+                    )
+                    last_logits = (
+                        self._lm_head(last_h_tok)[0, 0, :].detach().float().cpu()
+                        if (need_logits and self._lm_head is not None)
+                        else None
+                    )
+                    return BranchOutput(vocab_logits=last_logits, last_hidden_state=last_hidden)
+
+                # Fallback path if backbone/lm_head cannot be called separately.
+                forward_kwargs: dict[str, Any] = {
+                    "input_ids": q_ids,
+                    "attention_mask": full_mask,
+                    "position_ids": pos_ids,
+                    self._model_cache_kwarg: prefix.kv_cache,
+                    "use_cache": True,
+                    "output_hidden_states": need_hidden,
+                }
+                if self._supports_logits_to_keep:
+                    forward_kwargs["logits_to_keep"] = 1
                 outputs = self.model(**forward_kwargs)
-            last_logits = outputs.logits[0, -1, :].detach().float().cpu()
-            last_hidden = None
-            if need_hidden and outputs.hidden_states:
-                last_hidden = outputs.hidden_states[-1][0, -1, :].detach().float().cpu()
-            return BranchOutput(vocab_logits=last_logits, last_hidden_state=last_hidden)
+                last_logits = (
+                    outputs.logits[0, -1, :].detach().float().cpu() if need_logits else None
+                )
+                last_hidden = None
+                if need_hidden and outputs.hidden_states:
+                    last_hidden = outputs.hidden_states[-1][0, -1, :].detach().float().cpu()
+                return BranchOutput(vocab_logits=last_logits, last_hidden_state=last_hidden)
         finally:
             truncate_kv_cache(prefix.kv_cache, prefix.prefix_len)
 
@@ -419,7 +525,9 @@ class TinyThinkerBackend:
         cfg = build_tiny_thinker_config()
         self.model = Qwen2_5OmniThinkerForConditionalGeneration(cfg).eval()
         self.stats = verify_thinker_only(self.model)
-        self._cache_kwarg = _cache_kwarg_name(self.model)
+        self._backbone, self._lm_head, _ = _resolve_thinker_components(self.model)
+        assert self._backbone is not None and self._lm_head is not None
+        self._cache_kwarg = _cache_kwarg_name(self._backbone)
         self._device = torch.device("cpu")
         self._decision_head = None
         self._decision_head_config = None
@@ -469,8 +577,8 @@ class TinyThinkerBackend:
         input_ids = torch.tensor([ids], dtype=torch.long, device=self._device)
         attn_mask = torch.ones_like(input_ids)
 
-        with torch.no_grad():
-            outputs = self.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
+        with torch.inference_mode():
+            outputs = self._backbone(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
 
         kv_cache = _extract_output_cache(outputs)
         rope_deltas = _extract_rope_deltas(self.model)
@@ -490,6 +598,7 @@ class TinyThinkerBackend:
         suffix_text: str,
         *,
         need_hidden: bool = False,
+        need_logits: bool = True,
     ) -> BranchOutput:
         suffix_ids = self._tokenizer.encode(suffix_text)
         q_ids = torch.tensor([suffix_ids], dtype=torch.long, device=prefix.device)
@@ -508,16 +617,18 @@ class TinyThinkerBackend:
             "position_ids": pos_ids,
             self._cache_kwarg: prefix.kv_cache,
             "use_cache": True,
-            "output_hidden_states": need_hidden,
         }
 
         try:
-            with torch.no_grad():
-                outputs = self.model(**forward_kwargs)
-            last_logits = outputs.logits[0, -1, :].detach().float().cpu()
-            last_hidden = None
-            if need_hidden and outputs.hidden_states:
-                last_hidden = outputs.hidden_states[-1][0, -1, :].detach().float().cpu()
+            with torch.inference_mode():
+                outputs = self._backbone(**forward_kwargs)
+                last_h_tok = outputs[0][:, -1:, :]  # [1, 1, hidden_size]
+                last_hidden = last_h_tok[0, 0, :].detach().float().cpu() if need_hidden else None
+                last_logits = (
+                    self._lm_head(last_h_tok)[0, 0, :].detach().float().cpu()
+                    if need_logits
+                    else None
+                )
             return BranchOutput(vocab_logits=last_logits, last_hidden_state=last_hidden)
         finally:
             truncate_kv_cache(prefix.kv_cache, prefix.prefix_len)
@@ -611,6 +722,7 @@ class MockOmniBackend:
         suffix_text: str,
         *,
         need_hidden: bool = False,
+        need_logits: bool = True,
     ) -> BranchOutput:
         logits = torch.zeros(self._tokenizer.vocab_size, dtype=torch.float32)
         vis = float(prefix.metadata["visual_signal"])
@@ -657,7 +769,10 @@ class MockOmniBackend:
             gen = torch.Generator().manual_seed(seed_int)
             hidden = torch.randn(self._hidden_size, generator=gen) * 0.2 + sig
 
-        return BranchOutput(vocab_logits=logits, last_hidden_state=hidden)
+        return BranchOutput(
+            vocab_logits=logits if need_logits else None,
+            last_hidden_state=hidden,
+        )
 
     def release_prefix(self, prefix: PrefixState) -> None:
         prefix.metadata.clear()

@@ -58,11 +58,14 @@ sequenceDiagram
     end
 ```
 
-### 3.2 跨版本 `transformers` 4.x / 5.x 兼容要点
-通过实测验证，我们在代码中统一封装了以下版本差异：
-1. **Cache 参数与返回值名**：自动探测 `model.forward` 签名，优先使用 `cache`（`transformers 5.x`），低版本回退 `past_key_values`（`transformers 4.x`）。
-2. **`DynamicCache.crop` 语义**：`transformers 5.x` 要求传入负整数 `-tokens_to_remove`（传正整数会抛 `ValueError`），而 `4.x` 同样支持负整数表示裁剪尾部 `tokens_to_remove` 个 token；我们封装了 `truncate_kv_cache(cache, target_len)` 并在裁剪后断言 `cache.get_seq_length() == target_len`。
-3. **3D Position IDs 精确对齐**：显式传入 `position_ids = arange(L, L+m).view(1, 1, -1).expand(3, 1, -1) + rope_deltas`，在真实 `Qwen2_5OmniThinkerForConditionalGeneration` 实例上已验证：分支缓存前向与无缓存整句前向的末位 logits 和隐藏状态最大绝对误差 `< 1e-6`（FP32 机器精度级别一致）。
+### 3.2 跨版本 `transformers` 4.x / 5.x 兼容与显存/速度零副作用优化
+通过实测验证，我们在代码中统一封装了以下版本差异与推理优化（借鉴自 `Jev-Omni` 与 `jevtrainer`，数学输出等价）：
+1. **Prefill 绕过 `lm_head` + 单 Token 投影**：Prefill 阶段直接调用 Thinker backbone（`model.model`），完全跳过未使用的 `[1, L, 152064]` 词表矩阵乘（长切片省 ~1 GB 瞬时显存）；分支评估直接从 backbone 取最后 1 个位置的隐状态（不再传 `output_hidden_states=True` 缓存全部 36 层），零样本模式下仅对该 1 个 token 调用 `lm_head`，Decision Head 模式下彻底跳过 `lm_head`。
+2. **截断 Whisper 300s 静音 Padding（`trim_audio_padding`）**：`Qwen2_5OmniProcessor` 默认把短音频也 pad 到 300 秒；我们在送入 GPU 前按 `feature_attention_mask` 有效长度截断 `input_features[..., :n]`，实测 Audio Tower 输出 bit-for-bit 完全一致。
+3. **Cache 参数与返回值名**：自动探测 `model.forward` 签名，优先使用 `cache`（`transformers 5.x`），低版本回退 `past_key_values`（`transformers 4.x`）。
+4. **`DynamicCache.crop` 语义**：`transformers 5.x` 要求传入负整数 `-tokens_to_remove`（传正整数会抛 `ValueError`），而 `4.x` 同样支持负整数表示裁剪尾部 `tokens_to_remove` 个 token；我们封装了 `truncate_kv_cache(cache, target_len)` 并在裁剪后断言 `cache.get_seq_length() == target_len`。
+5. **3D Position IDs 精确对齐**：显式传入 `position_ids = arange(L, L+m).view(1, 1, -1).expand(3, 1, -1) + rope_deltas`，在真实 `Qwen2_5OmniThinkerForConditionalGeneration` 实例上已验证：分支缓存前向与无缓存整句前向的末位 logits 和隐藏状态最大绝对误差 `< 1e-6`（FP32 机器精度级别一致）。
+6. **安全的 Chat Template 渲染**：优先调用 `tokenizer.apply_chat_template` 避免部分 `processor.apply_chat_template` 对语音输出 system prompt 的多余校验，全程使用 `torch.inference_mode()`。
 
 ---
 

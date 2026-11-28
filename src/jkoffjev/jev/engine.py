@@ -81,7 +81,9 @@ class JevEngine:
         head = self.backend.decision_head
         assert head is not None
         formatted = build_question_suffix(question)
-        out = self.backend.evaluate_branch(prefix, formatted.suffix_text, need_hidden=True)
+        out = self.backend.evaluate_branch(
+            prefix, formatted.suffix_text, need_hidden=True, need_logits=False
+        )
         if out.last_hidden_state is None:
             raise RuntimeError("Backend did not return last_hidden_state required by DecisionHead.")
 
@@ -116,14 +118,20 @@ class JevEngine:
     ) -> QuestionResult:
         anchor_groups = self._anchor_ids[question.name]
         formatted = build_question_suffix(question, swap_binary_order=False)
-        out = self.backend.evaluate_branch(prefix, formatted.suffix_text, need_hidden=False)
+        out = self.backend.evaluate_branch(
+            prefix, formatted.suffix_text, need_hidden=False, need_logits=True
+        )
+        if out.vocab_logits is None:
+            raise RuntimeError("Backend did not return vocab_logits for zero-shot readout.")
         fwd_logits = extract_anchor_logits(out.vocab_logits, anchor_groups)
 
         if self.permutation_check and isinstance(question, NoulQuestion):
             swapped_fmt = build_question_suffix(question, swap_binary_order=True)
             swp_out = self.backend.evaluate_branch(
-                prefix, swapped_fmt.suffix_text, need_hidden=False
+                prefix, swapped_fmt.suffix_text, need_hidden=False, need_logits=True
             )
+            if swp_out.vocab_logits is None:
+                raise RuntimeError("Backend did not return vocab_logits for permutation check.")
             swp_logits = extract_anchor_logits(swp_out.vocab_logits, anchor_groups)
             merged_logits = average_permuted_logits(
                 forward_logits=fwd_logits,
@@ -205,7 +213,9 @@ class JevEngine:
         prefix = self.backend.prefill(self.schema.system_prompt, clip, modality_mode=mode)
         try:
             formatted = build_question_suffix(question)
-            out = self.backend.evaluate_branch(prefix, formatted.suffix_text, need_hidden=True)
+            out = self.backend.evaluate_branch(
+                prefix, formatted.suffix_text, need_hidden=True, need_logits=False
+            )
             if out.last_hidden_state is None:
                 raise RuntimeError("Backend did not return last_hidden_state.")
             return {

@@ -26,6 +26,7 @@ class HeadTrainConfig:
     lr: float = 1e-2
     weight_decay: float = 1e-3
     brier_weight: float = 0.25
+    rps_weight: float = 0.0
     val_ratio: float = 0.2
     max_slots: int = 256
     seed: int = 42
@@ -58,22 +59,46 @@ class HeadTrainSummary:
         }
 
 
+def ranked_probability_score_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    counts: torch.Tensor,
+) -> torch.Tensor:
+    """Ranked Probability Score (RPS) over active ordered slots for ordinal tasks."""
+    probs = F.softmax(logits.float(), dim=-1)
+    one_hot = F.one_hot(labels, num_classes=logits.shape[-1]).float()
+    losses: list[torch.Tensor] = []
+    for i in range(logits.shape[0]):
+        k = int(counts[i].item())
+        if k < 2:
+            continue
+        cdf_p = probs[i, :k].cumsum(dim=0)
+        cdf_q = one_hot[i, :k].cumsum(dim=0)
+        losses.append(((cdf_p - cdf_q) ** 2).sum() / max(k - 1, 1))
+    if not losses:
+        return torch.zeros((), dtype=torch.float32, device=logits.device)
+    return torch.stack(losses).mean()
+
+
 def _combined_ce_brier_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
     counts: torch.Tensor,
     brier_weight: float,
+    rps_weight: float = 0.0,
 ) -> torch.Tensor:
-    """Cross-entropy plus masked multi-class Brier calibration loss."""
-    ce = F.cross_entropy(logits, labels)
-    if brier_weight <= 0.0:
-        return ce
-    probs = F.softmax(logits, dim=-1)
-    one_hot = F.one_hot(labels, num_classes=logits.shape[-1]).float()
-    slots = torch.arange(logits.shape[-1], device=logits.device).unsqueeze(0)
-    active = (slots < counts.unsqueeze(1)).float()
-    brier = (((probs - one_hot) ** 2) * active).sum(dim=-1).mean()
-    return ce + brier_weight * brier
+    """Cross-entropy plus optional masked Brier and ordinal RPS calibration losses."""
+    loss = F.cross_entropy(logits, labels)
+    if brier_weight > 0.0:
+        probs = F.softmax(logits, dim=-1)
+        one_hot = F.one_hot(labels, num_classes=logits.shape[-1]).float()
+        slots = torch.arange(logits.shape[-1], device=logits.device).unsqueeze(0)
+        active = (slots < counts.unsqueeze(1)).float()
+        brier = (((probs - one_hot) ** 2) * active).sum(dim=-1).mean()
+        loss = loss + brier_weight * brier
+    if rps_weight > 0.0:
+        loss = loss + rps_weight * ranked_probability_score_loss(logits, labels, counts)
+    return loss
 
 
 def train_slot_head(
@@ -119,7 +144,9 @@ def train_slot_head(
             batch = order[start : start + cfg.batch_size]
             optimizer.zero_grad()
             logits = head(x_tr[batch], counts=c_tr[batch])
-            loss = _combined_ce_brier_loss(logits, y_tr[batch], c_tr[batch], cfg.brier_weight)
+            loss = _combined_ce_brier_loss(
+                logits, y_tr[batch], c_tr[batch], cfg.brier_weight, cfg.rps_weight
+            )
             loss.backward()
             optimizer.step()
             epoch_loss += float(loss.item())

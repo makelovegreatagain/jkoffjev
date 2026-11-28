@@ -87,4 +87,5 @@ flowchart LR
 - [系统架构详解（Thinker-Only、TMRoPE KV Cache 复用与 Jev 引擎）](docs/ARCHITECTURE.md)
 - [Jev Schema 自定义、概率校准与 Decision Head 微调指南](docs/SCHEMA_AND_CALIBRATION.md)
 - [CUDA GPU 部署、离线权重裁剪与显存调优指南](docs/GPU_DEPLOYMENT.md)
+- [主线实验设计（E0–E5：底座对比、模态消融、离线策略扫参与演进门禁）](docs/EXPERIMENTS.md)
 - [默认多维判定 Schema 配置](configs/adult_content_v1.yaml)

@@ -13,7 +13,12 @@ from jkoffjev.jev.prompts import build_question_suffix, resolve_anchor_token_ids
 from jkoffjev.jev.readout import extract_anchor_logits
 from jkoffjev.jev.schema import default_adult_schema
 from jkoffjev.media.sampler import ClipSample, ClipWindow
-from jkoffjev.model.backends import ModalityMode, PrefixState, TinyThinkerBackend
+from jkoffjev.model.backends import (
+    ModalityMode,
+    PrefixState,
+    TinyThinkerBackend,
+    trim_audio_padding,
+)
 from jkoffjev.training.head_trainer import HeadTrainConfig, train_slot_head
 
 
@@ -146,3 +151,74 @@ def test_tiny_thinker_with_trained_decision_head_e2e(tmp_path: Path) -> None:
     assert ev.results["explicit_level"].status == "ok"
     assert ev.results["severity"].status == "ok"
     assert 0.0 <= float(ev.results["is_adult"].prob or 0.0) <= 1.0
+
+
+def test_zero_lm_head_on_prefill_and_1_token_branch_projection(tmp_path: Path) -> None:
+    """Verify Prefill never calls lm_head, zero-shot projects only 1 token, and DecisionHead skips lm_head."""
+    schema = default_adult_schema()
+    clip = _make_sample_clip(with_audio=True)
+
+    # 1. Zero-shot readout: 0 lm_head calls during Prefill, 1-token lm_head per branch.
+    backend = TinyThinkerBackend(seed=19)
+    lm_head_shapes: list[tuple[int, ...]] = []
+    hook = backend.model.lm_head.register_forward_hook(
+        lambda _m, inp, _out: lm_head_shapes.append(tuple(inp[0].shape))
+    )
+    try:
+        prefix = backend.prefill(schema.system_prompt, clip, modality_mode="shared")
+        assert lm_head_shapes == [], "Prefill must not invoke lm_head!"
+        backend.release_prefix(prefix)
+
+        engine = JevEngine(backend, schema)
+        engine.evaluate_clip(clip)
+        assert len(lm_head_shapes) == len(schema.questions)
+        assert all(shape == (1, 1, backend.hidden_size) for shape in lm_head_shapes)
+    finally:
+        hook.remove()
+
+    # 2. Decision Head readout: lm_head is never invoked at all.
+    d = backend.hidden_size
+    torch.manual_seed(1)
+    feats = torch.cat([torch.randn(10, d) + 2.0, torch.randn(10, d) - 2.0], dim=0)
+    labels = torch.cat([torch.zeros(10, dtype=torch.long), torch.ones(10, dtype=torch.long)])
+    counts = torch.full((20,), 2, dtype=torch.long)
+    train_slot_head(feats, labels, counts, tmp_path / "h", config=HeadTrainConfig(epochs=10, max_slots=16))
+
+    head_backend = TinyThinkerBackend(seed=19, head_path=str(tmp_path / "h"))
+    head_lm_calls: list[int] = []
+    hook2 = head_backend.model.lm_head.register_forward_hook(
+        lambda _m, _inp, _out: head_lm_calls.append(1)
+    )
+    try:
+        JevEngine(head_backend, schema).evaluate_clip(clip)
+        assert head_lm_calls == [], "DecisionHead mode must skip lm_head completely!"
+    finally:
+        hook2.remove()
+
+
+def test_trim_audio_padding_is_bit_exact() -> None:
+    """Verify trimming trailing 300s Whisper silence padding yields identical audio features."""
+    backend = TinyThinkerBackend(seed=3)
+    torch.manual_seed(3)
+    padded_feats = torch.zeros(1, 16, 128)
+    padded_feats[:, :, :30] = torch.randn(1, 16, 30)
+    padded_mask = torch.zeros(1, 128, dtype=torch.long)
+    padded_mask[:, :30] = 1
+
+    trimmed = trim_audio_padding(
+        {"input_features": padded_feats.clone(), "feature_attention_mask": padded_mask.clone()}
+    )
+    assert trimmed["input_features"].shape == (1, 16, 30)
+    assert trimmed["feature_attention_mask"].shape == (1, 30)
+
+    with torch.inference_mode():
+        ref = backend.model.get_audio_features(
+            padded_feats, feature_attention_mask=padded_mask, return_dict=True
+        ).last_hidden_state
+        opt = backend.model.get_audio_features(
+            trimmed["input_features"],
+            feature_attention_mask=trimmed["feature_attention_mask"],
+            return_dict=True,
+        ).last_hidden_state
+    assert torch.equal(ref, opt)
+

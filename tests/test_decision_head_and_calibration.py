@@ -20,7 +20,11 @@ from jkoffjev.training.calibration import (
     load_calibration_profile,
     save_calibration_profile,
 )
-from jkoffjev.training.head_trainer import HeadTrainConfig, train_slot_head
+from jkoffjev.training.head_trainer import (
+    HeadTrainConfig,
+    ranked_probability_score_loss,
+    train_slot_head,
+)
 
 
 def test_jev_slot_head_masking_normalization_and_roundtrip(tmp_path: Path) -> None:
@@ -109,3 +113,16 @@ def test_temperature_calibration_reduces_overconfidence_nll(tmp_path: Path) -> N
     cal_path = save_calibration_profile(profile, tmp_path / "cal.json", diagnostics={"is_adult": res.to_dict()})
     loaded = load_calibration_profile(cal_path)
     assert loaded.get("is_adult").temperature == res.calibration.temperature
+
+
+def test_ranked_probability_score_respects_ordinal_distance() -> None:
+    """RPS must penalize predicting tier 0 more than tier 3 when ground truth is tier 4."""
+    gold = torch.tensor([4])
+    counts = torch.tensor([5])
+    near_logits = torch.tensor([[-5.0, -5.0, -5.0, 5.0, -5.0]])  # predicts tier 3
+    far_logits = torch.tensor([[5.0, -5.0, -5.0, -5.0, -5.0]])  # predicts tier 0
+
+    rps_near = float(ranked_probability_score_loss(near_logits, gold, counts).item())
+    rps_far = float(ranked_probability_score_loss(far_logits, gold, counts).item())
+    assert 0.0 < rps_near < rps_far
+

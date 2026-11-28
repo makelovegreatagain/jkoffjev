@@ -8,6 +8,7 @@ from jkoffjev.model.backends import (
     QwenOmniThinkerBackend,
     TinyThinkerBackend,
     create_backend,
+    trim_audio_padding,
     truncate_kv_cache,
 )
 from jkoffjev.model.pruner import PruneReport, prune_omni_to_thinker
@@ -31,6 +32,7 @@ __all__ = [
     "create_backend",
     "load_thinker_only",
     "prune_omni_to_thinker",
+    "trim_audio_padding",
     "truncate_kv_cache",
     "verify_thinker_only",
 ]
