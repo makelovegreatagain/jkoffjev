@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Environments
+.venv/
+venv/
+.env
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local artifacts & model weights
+*.safetensors
+*.pt
+*.pth
+*.bin
+checkpoints/
+weights/
+outputs/
+*.jsonl
+!tests/fixtures/*.jsonl
+
+# OS
+.DS_Store
