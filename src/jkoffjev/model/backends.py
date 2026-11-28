@@ -655,6 +655,8 @@ class QwenOmniThinkerBackend:
                 )
                 selected_logits = outputs.logits[0, read_positions, :].detach().float().cpu()
 
+        if self._device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
         return [selected_logits[i] for i in range(len(questions))]
 
     def release_prefix(self, prefix: PrefixState) -> None:
@@ -663,6 +665,8 @@ class QwenOmniThinkerBackend:
         prefix.attention_mask = None
         if prefix.device.type == "cuda":
             torch.cuda.empty_cache()
+        elif prefix.device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -946,6 +950,8 @@ class TinyThinkerBackend:
             selected_h = outputs[0][0, read_positions, :]  # [N, hidden_size]
             selected_logits = self._lm_head(selected_h).detach().float().cpu()  # [N, vocab]
 
+        if self._device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
         return [selected_logits[i] for i in range(len(questions))]
 
     def release_prefix(self, prefix: PrefixState) -> None:

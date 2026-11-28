@@ -143,3 +143,38 @@ def test_verify_thinker_only_rejects_talker_module() -> None:
 
     with pytest.raises(RuntimeError, match="Thinker-only invariant"):
         verify_thinker_only(BadOmniModel())
+
+
+def test_pruner_skips_absent_talker_only_shard(tmp_path: Path) -> None:
+    """Pruner must succeed even if a Talker/Token2Wav-only shard (e.g. shard 3) was never downloaded."""
+    src = tmp_path / "partial_omni"
+    dst = tmp_path / "pruned"
+    src.mkdir()
+
+    cfg = build_tiny_thinker_config()
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "qwen2_5_omni", "thinker_config": cfg.to_dict()}),
+        encoding="utf-8",
+    )
+    save_file({"thinker.lm_head.weight": torch.randn(4, 4)}, str(src / "model-00001-of-00002.safetensors"))
+    # Shard 2 is listed in index.json as 100% talker/token2wav and intentionally NOT present on disk.
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "thinker.lm_head.weight": "model-00001-of-00002.safetensors",
+                    "talker.model.weight": "model-00002-of-00002.safetensors",
+                    "token2wav.dit.weight": "model-00002-of-00002.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = prune_omni_to_thinker(src, dst)
+    assert report.kept_tensors == 1
+    assert report.dropped_tensors == 2
+    assert report.dropped_prefix_counts["talker"] == 1
+    assert report.dropped_prefix_counts["token2wav"] == 1
+

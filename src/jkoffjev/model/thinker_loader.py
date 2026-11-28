@@ -261,12 +261,17 @@ def load_thinker_only(config: ModelLoadConfig) -> ThinkerBundle:
     )
     thinker_cfg = getattr(raw_cfg, "thinker_config", raw_cfg)
 
+    single_target_device = (
+        config.device_map if config.device_map in ("cpu", "mps") else None
+    )
     load_kwargs: dict[str, Any] = {
         "config": thinker_cfg,
         dtype_kwarg: dtype_val,
-        "device_map": config.device_map,
+        "low_cpu_mem_usage": True,
         "trust_remote_code": config.trust_remote_code,
     }
+    if single_target_device is None:
+        load_kwargs["device_map"] = config.device_map
     if config.attn_implementation:
         load_kwargs["attn_implementation"] = config.attn_implementation
 
@@ -288,6 +293,8 @@ def load_thinker_only(config: ModelLoadConfig) -> ThinkerBundle:
         layout.model_path,
         **load_kwargs,
     )
+    if single_target_device is not None:
+        model = model.to(single_target_device)
 
     if config.lora_path:
         from peft import PeftModel

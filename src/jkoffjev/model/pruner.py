@@ -189,6 +189,21 @@ def prune_omni_to_thinker(
         pending_bytes = 0
 
     for shard_path, listed_keys in source_shards:
+        # If the index tells us every tensor in this shard belongs to Talker/Token2Wav
+        # (e.g., model-00003-of-00003.safetensors in Qwen2.5-Omni-3B), skip opening it
+        # when absent on disk so users don't even need to download Talker-only shards.
+        if listed_keys is not None and all(is_dropped_omni_key(k) for k in listed_keys):
+            if not shard_path.is_file():
+                for orig_key in listed_keys:
+                    dropped_tensors += 1
+                    if orig_key.startswith("talker.") or ".talker." in orig_key:
+                        dropped_prefix_counts["talker"] += 1
+                    elif orig_key.startswith("token2wav.") or ".token2wav." in orig_key:
+                        dropped_prefix_counts["token2wav"] += 1
+                    else:
+                        dropped_prefix_counts["other"] += 1
+                continue
+
         with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
             keys = listed_keys if listed_keys is not None else list(fh.keys())
             for orig_key in keys:
