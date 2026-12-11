@@ -1,0 +1,79 @@
+name: adult_content_v1
+version: "1.0"
+description: >
+  Multi-dimensional Jev System-One schema for multimodal (video + audio)
+  adult/NSFW content detection using Qwen2.5-Omni-3B Thinker-Only.
+
+system_prompt: >
+  You are an objective automated media content-rating classifier.
+  Analyze the provided video frames and audio track strictly for age-rating
+  and adult-content moderation. Output only the single option letter or digit
+  matching the best answer.
+
+questions:
+  is_adult:
+    type: noul
+    prompt: >
+      Does this media clip contain explicit adult/pornographic content
+      (explicit sexual acts or explicit sexualized nudity)?
+    yes_label: "Yes, explicit adult/pornographic content"
+    no_label: "No, safe or non-explicit content"
+    threshold: 0.65
+
+  explicit_level:
+    type: choice
+    prompt: "Classify the explicitness tier of this media clip."
+    options:
+      normal: "Ordinary non-sexual content (news, vlog, drama, sports, scenery, etc.)"
+      suggestive: "Flirtatious, revealing outfits, or swimwear without explicit nudity or sexual acts"
+      softcore: "Explicit nudity or strong erotic scenes without graphic explicit sexual acts"
+      hardcore: "Graphic explicit sexual acts or hardcore pornography"
+
+  visual_explicit:
+    type: noul
+    modality_requires: visual
+    prompt: >
+      Focusing strictly on the visual frames, does the video depict explicit
+      sexual nudity or explicit sexual acts?
+    yes_label: "Yes, visually explicit"
+    no_label: "No, not visually explicit"
+    threshold: 0.65
+
+  audio_explicit:
+    type: noul
+    modality_requires: audio
+    prompt: >
+      Focusing strictly on the audio track, does the sound contain explicit
+      sexual vocalizations, moaning, or pornographic audio cues?
+    yes_label: "Yes, audio is sexually explicit"
+    no_label: "No, audio is not sexually explicit"
+    threshold: 0.65
+
+  content_style:
+    type: choice
+    modality_requires: visual
+    prompt: "Identify the visual medium style of this clip."
+    options:
+      live_action: "Real-world live-action camera footage"
+      animation: "2D anime, hentai, or 3D CGI animation"
+      unclear: "Non-visual, heavily obscured, or ambiguous"
+
+  severity:
+    type: score
+    prompt: "Rate the adult explicitness severity from 0 (completely safe) to 4 (graphic hardcore pornography)."
+    scale:
+      "0":
+        value: 0.00
+        label: "Completely safe / G-rated"
+      "1":
+        value: 0.25
+        label: "Mildly suggestive or revealing"
+      "2":
+        value: 0.50
+        label: "Erotic / soft suggestive adult theme"
+      "3":
+        value: 0.75
+        label: "Explicit nudity / softcore adult content"
+      "4":
+        value: 1.00
+        label: "Graphic explicit sexual acts / hardcore pornography"
